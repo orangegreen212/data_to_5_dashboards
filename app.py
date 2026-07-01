@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from pathlib import Path
@@ -41,167 +42,276 @@ fdf = df[
 st.sidebar.markdown(f"**{len(fdf)}** of **{len(df)}** records")
 
 st.title("📊 AI & Workforce Impact — Dashboards")
+st.caption("5 analytical perspectives on the same dataset — one for each role.")
+
+with st.expander("🧭 What question does each dashboard answer?", expanded=True):
+    st.table(pd.DataFrame({
+        "Role": ["Data Analyst", "Marketing / Adoption Analyst", "Engagement Analyst",
+                 "Revenue Analyst", "HR Analyst"],
+        "Main business question": [
+            "Can we trust the data?",
+            "Where is AI adoption growing — and where should we focus next?",
+            "Are employees actively using AI tools?",
+            "Are investments delivering value?",
+            "Where is workforce risk highest?",
+        ],
+    }))
 
 if fdf.empty:
     st.warning("No data matches the selected filters.")
     st.stop()
 
-# ---------------- helpers ----------------
-def trend_growth(data, field):
-    g = data.groupby("q")[field].mean().sort_index()
-    if len(g) < 2:
-        return None, None
-    first_q, last_q = g.index[0], g.index[-1]
-    first, last = g.iloc[0], g.iloc[-1]
-    if first == 0:
-        return None, first_q
-    return (last - first) / abs(first) * 100, first_q
-
-def metric_with_growth(col, label, value, growth, first_q, fmt="{:.1f}%"):
-    delta = None
-    if growth is not None:
-        delta = fmt.format(growth) + f" since {first_q}"
-    col.metric(label, value, delta=delta)
-
 tabs = st.tabs([
     "1️⃣ Data Analyst",
     "2️⃣ Adoption / Marketing Analyst",
-    "3️⃣ Engagement / Web Analyst",
+    "3️⃣ Engagement Analyst",
     "4️⃣ Revenue Analyst",
-    "5️⃣ Workforce (HR) Analyst",
+    "5️⃣ HR Analyst",
 ])
 
-# ============ TAB 1: Data Analyst ============
+# ======================================================================
+# TAB 1 — Data Analyst: "Can we trust the data?"
+# ======================================================================
 with tabs[0]:
+    st.subheader("Can we trust the data?")
+
+    numeric_cols = ["adoption", "prod", "disp_risk", "wage_pct", "hours", "reskill_usd", "confidence"]
+    missing_pct = fdf[numeric_cols].isna().mean() * 100
+    total_missing = int(fdf[numeric_cols].isna().sum().sum())
+
+    # outlier count via IQR
+    def outlier_count(s):
+        s = s.dropna()
+        q1, q3 = s.quantile(.25), s.quantile(.75)
+        iqr = q3 - q1
+        return int(((s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)).sum())
+
+    total_outliers = sum(outlier_count(fdf[c]) for c in numeric_cols)
+    completeness = 100 - fdf[numeric_cols].isna().mean().mean() * 100
+
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Total Records", f"{len(fdf):,}")
-    c2.metric("Avg Data Confidence", f"{fdf['confidence'].mean()*100:.1f}%")
-    c3.metric("Countries Covered", fdf["country"].nunique())
-    c4.metric("Industries Covered", fdf["industry"].nunique())
-    c5.metric("Total Workforce Represented", f"{fdf['workforce'].sum()/1e6:.2f}M")
+    c1.metric("Records", f"{len(fdf):,}")
+    c2.metric("Completeness", f"{completeness:.1f}%")
+    c3.metric("Missing Values", total_missing)
+    c4.metric("Avg Confidence Score", f"{fdf['confidence'].mean()*100:.1f}%")
+    c5.metric("Outliers (IQR method)", total_outliers)
 
-    col1, col2, col3 = st.columns(3)
-    trend = fdf.groupby("q")["adoption"].mean().sort_index().reset_index()
-    fig = px.line(trend, x="q", y="adoption", markers=True, title="Avg AI Adoption Rate by Quarter")
-    col1.plotly_chart(fig, use_container_width=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        mp = missing_pct.reset_index()
+        mp.columns = ["field", "missing_pct"]
+        fig = px.bar(mp, x="missing_pct", y="field", orientation="h",
+                     title="Missing Values by Field (%)", color_discrete_sequence=["#f0b100"])
+        fig.update_layout(yaxis={"categoryorder": "total ascending"})
+        st.plotly_chart(fig, use_container_width=True)
+    with col2:
+        melted = fdf[numeric_cols].melt(var_name="field", value_name="value")
+        fig = px.box(melted, x="field", y="value", title="Distribution & Outliers by Field", points="outliers")
+        st.plotly_chart(fig, use_container_width=True)
 
-    fig = px.histogram(fdf, x="confidence", nbins=8, title="Data Confidence Score — distribution")
-    col2.plotly_chart(fig, use_container_width=True)
+    coverage = fdf.pivot_table(index="region", columns="year", values="country", aggfunc="count", fill_value=0)
+    fig = px.imshow(coverage, text_auto=True, aspect="auto", color_continuous_scale="Blues",
+                     title="Data Coverage — Records by Region × Year")
+    st.plotly_chart(fig, use_container_width=True)
 
-    rc = fdf["region"].value_counts().reset_index()
-    rc.columns = ["region", "count"]
-    fig = px.bar(rc, x="region", y="count", title="Record Coverage by Region")
-    col3.plotly_chart(fig, use_container_width=True)
-
-# ============ TAB 2: Adoption / Marketing Analyst ============
+# ======================================================================
+# TAB 2 — Marketing/Adoption Analyst: "Where is AI adoption growing — and where next?"
+# ======================================================================
 with tabs[1]:
-    growth, first_q = trend_growth(fdf, "adoption")
-    by_ind = fdf.groupby("industry")["adoption"].mean().sort_values(ascending=False)
-    top_ind = by_ind.index[0]
+    st.subheader("Where is AI adoption growing — and where should we focus next?")
+
+    def growth_pct(g):
+        g = g.sort_index()
+        if len(g) < 2 or g.iloc[0] == 0:
+            return 0
+        return (g.iloc[-1] - g.iloc[0]) / abs(g.iloc[0]) * 100
+
+    by_ind = fdf.groupby("industry").agg(
+        adoption=("adoption", "mean"),
+        workforce=("workforce", "sum"),
+        sector=("sector", "first"),
+    )
+    growth_by_ind = fdf.groupby(["industry", "q"])["adoption"].mean().groupby("industry").apply(growth_pct)
+    by_ind["growth"] = growth_by_ind
+
+    overall_growth = growth_pct(fdf.groupby("q")["adoption"].mean())
     genai_share = fdf["genai"].mean() * 100
-    gap = by_ind.max() - by_ind.min()
+    fastest = by_ind["growth"].idxmax()
+    lowest_adopt_high_growth = by_ind[(by_ind["adoption"] < by_ind["adoption"].median())].sort_values("growth", ascending=False)
+    focus_next = lowest_adopt_high_growth.index[0] if len(lowest_adopt_high_growth) else "-"
 
     c1, c2, c3, c4 = st.columns(4)
-    metric_with_growth(c1, "Avg AI Adoption Rate", f"{fdf['adoption'].mean():.1f}%", growth, first_q)
-    c2.metric("Top Industry by Adoption", top_ind, f"{by_ind.iloc[0]:.1f}% avg")
-    c3.metric("Records in Generative-AI Era", f"{genai_share:.1f}%")
-    c4.metric("Adoption Gap (industries)", f"{gap:.1f} pts", "max − min industry avg")
+    c1.metric("Avg Adoption Rate", f"{fdf['adoption'].mean():.1f}%", f"{overall_growth:+.1f}% trend")
+    c2.metric("GenAI-Era Penetration", f"{genai_share:.1f}%")
+    c3.metric("Fastest-Growing Industry", fastest, f"{by_ind.loc[fastest,'growth']:+.1f}%")
+    c4.metric("Focus-Next Candidate", focus_next, "low adoption, high growth")
 
-    col1, col2, col3 = st.columns(3)
-    trend = fdf.groupby("q")["adoption"].mean().sort_index().reset_index()
-    fig = px.line(trend, x="q", y="adoption", markers=True, title="Adoption Rate Trend")
-    col1.plotly_chart(fig, use_container_width=True)
-
-    top10 = by_ind.head(10).reset_index()
-    fig = px.bar(top10, x="adoption", y="industry", orientation="h", title="Top 10 Industries by Adoption Rate")
-    fig.update_layout(yaxis={"categoryorder": "total ascending"})
-    col2.plotly_chart(fig, use_container_width=True)
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        plot_df = by_ind.reset_index()
+        fig = px.scatter(plot_df, x="adoption", y="growth", size="workforce", color="sector",
+                          hover_name="industry", size_max=45,
+                          title="Adoption Level vs Growth Rate by Industry (bubble = workforce size)")
+        fig.add_hline(y=plot_df["growth"].median(), line_dash="dot", line_color="gray")
+        fig.add_vline(x=plot_df["adoption"].median(), line_dash="dot", line_color="gray")
+        fig.add_annotation(x=plot_df["adoption"].min(), y=plot_df["growth"].max(), text="Focus next ↑",
+                            showarrow=False, font=dict(color="#4ade80"))
+        st.plotly_chart(fig, use_container_width=True)
+    with col2:
+        trend = fdf.groupby("q")["adoption"].mean().sort_index().reset_index()
+        fig = px.line(trend, x="q", y="adoption", markers=True, title="Overall Adoption Trend")
+        st.plotly_chart(fig, use_container_width=True)
 
     by_reg = fdf.groupby("region")["adoption"].mean().sort_values(ascending=False).reset_index()
-    fig = px.bar(by_reg, x="region", y="adoption", title="Adoption Rate by Region")
-    col3.plotly_chart(fig, use_container_width=True)
+    fig = px.bar(by_reg, x="region", y="adoption", title="Adoption Rate by Region", color_discrete_sequence=["#6ea8fe"])
+    st.plotly_chart(fig, use_container_width=True)
 
-# ============ TAB 3: Engagement / Web Analyst ============
+# ======================================================================
+# TAB 3 — Engagement Analyst: "Are employees actively using AI tools?"
+# ======================================================================
 with tabs[2]:
-    growth, first_q = trend_growth(fdf, "hours")
-    by_skill = fdf.groupby("skill").agg(hours=("hours", "mean"), prod=("prod", "mean")).sort_values("hours", ascending=False)
-    top_skill = by_skill.index[0]
+    st.subheader("Are employees actively using AI tools?")
+
+    hrs = fdf["hours"].dropna()
+    low, high = hrs.quantile(.33), hrs.quantile(.66)
+    def band(h):
+        if pd.isna(h): return np.nan
+        if h <= low: return "Low"
+        if h <= high: return "Medium"
+        return "High"
+    fdf_e = fdf.copy()
+    fdf_e["engagement_band"] = fdf_e["hours"].apply(band)
     corr = fdf["hours"].corr(fdf["prod"])
+    high_share = (fdf_e["engagement_band"] == "High").mean() * 100
 
     c1, c2, c3, c4 = st.columns(4)
-    metric_with_growth(c1, "Avg AI Tool Usage", f"{fdf['hours'].mean():.1f} hrs/week", growth, first_q)
-    c2.metric("Avg Productivity Impact Score", f"{fdf['prod'].mean():.2f}")
-    c3.metric("Most Engaged Skill Category", top_skill, f"{by_skill.loc[top_skill,'hours']:.1f} hrs/week avg")
-    c4.metric("Usage↔Productivity Correlation", f"{corr:.2f}" if pd.notna(corr) else "–", "Pearson r")
+    c1.metric("Avg Usage", f"{fdf['hours'].mean():.1f} hrs/week")
+    c2.metric("High-Engagement Share", f"{high_share:.1f}%")
+    c3.metric("Usage↔Productivity Correlation", f"{corr:.2f}" if pd.notna(corr) else "–", "Pearson r")
+    c4.metric("Avg Productivity Impact", f"{fdf['prod'].mean():.2f}")
 
     col1, col2 = st.columns(2)
+    with col1:
+        fig = px.scatter(fdf_e, x="hours", y="prod", color="engagement_band", trendline="ols",
+                          title="Usage Hours vs Productivity Impact (per record)",
+                          color_discrete_map={"Low": "#f87171", "Medium": "#f0b100", "High": "#4ade80"})
+        st.plotly_chart(fig, use_container_width=True)
+    with col2:
+        band_counts = fdf_e["engagement_band"].value_counts().reindex(["Low", "Medium", "High"]).reset_index()
+        band_counts.columns = ["band", "count"]
+        fig = px.bar(band_counts, x="band", y="count", title="Engagement Segments (record count)",
+                     color="band", color_discrete_map={"Low": "#f87171", "Medium": "#f0b100", "High": "#4ade80"})
+        fig.update_layout(showlegend=False)
+        st.plotly_chart(fig, use_container_width=True)
+
     trend = fdf.groupby("q")["hours"].mean().sort_index().reset_index()
-    fig = px.line(trend, x="q", y="hours", markers=True, title="AI Tool Usage Hours/Week Trend")
-    col1.plotly_chart(fig, use_container_width=True)
+    fig = px.line(trend, x="q", y="hours", markers=True, title="Usage Hours Trend Over Time")
+    st.plotly_chart(fig, use_container_width=True)
 
-    bs = by_skill.reset_index()
-    fig = go.Figure()
-    fig.add_bar(x=bs["skill"], y=bs["hours"], name="Hours/week", marker_color="#6ea8fe")
-    fig.add_scatter(x=bs["skill"], y=bs["prod"], name="Productivity Impact", yaxis="y2",
-                     mode="lines+markers", line=dict(color="#fb923c"))
-    fig.update_layout(
-        title="Productivity Impact vs Usage Hours by Skill Category",
-        yaxis=dict(title="Hours/week"),
-        yaxis2=dict(title="Productivity Impact", overlaying="y", side="right"),
-        legend=dict(orientation="h", y=1.1),
-    )
-    col2.plotly_chart(fig, use_container_width=True)
-
-# ============ TAB 4: Revenue Analyst ============
+# ======================================================================
+# TAB 4 — Revenue Analyst: "Are investments delivering value?"
+# ======================================================================
 with tabs[3]:
-    total_reskill = fdf["reskill_usd"].sum()
-    total_workforce = fdf["workforce"].sum()
-    growth, first_q = trend_growth(fdf, "wage_pct")
-    efficiency = fdf["prod"].mean() / (fdf["reskill_usd"].mean() / 10000)
+    st.subheader("Are investments delivering value?")
+
+    by_ind_r = fdf.groupby("industry").agg(
+        investment=("reskill_usd", "sum"),
+        workforce=("workforce", "sum"),
+        prod=("prod", "mean"),
+        sector=("sector", "first"),
+    )
+    by_ind_r["inv_per_worker"] = by_ind_r["investment"] / by_ind_r["workforce"]
+    by_ind_r["efficiency"] = by_ind_r["prod"] / (by_ind_r["inv_per_worker"] / 1000)
+
+    best_eff = by_ind_r["efficiency"].idxmax()
+    worst_eff = by_ind_r["efficiency"].idxmin()
+    by_reg_r = fdf.groupby("region").apply(lambda g: g["reskill_usd"].sum() / g["workforce"].sum())
+    highest_cost_region = by_reg_r.idxmax()
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Reskilling Investment", f"${total_reskill/1e6:.2f}M")
-    c2.metric("Investment per Worker", f"${total_reskill/total_workforce:,.0f}")
-    metric_with_growth(c3, "Avg Wage Change", f"{fdf['wage_pct'].mean():.2f}%", growth, first_q, fmt="{:.2f}%")
-    c4.metric("Efficiency", f"{efficiency:.2f}", "productivity pts per $10k invested")
+    c1.metric("Best ROI Industry", best_eff, f"{by_ind_r.loc[best_eff,'efficiency']:.2f} pts/$1k")
+    c2.metric("Diminishing-Returns Industry", worst_eff, f"{by_ind_r.loc[worst_eff,'efficiency']:.2f} pts/$1k")
+    c3.metric("Highest Cost-per-Worker Region", highest_cost_region, f"${by_reg_r.max():,.0f}/worker")
+    c4.metric("Avg Investment per Worker", f"${by_ind_r['inv_per_worker'].mean():,.0f}")
 
-    col1, col2 = st.columns(2)
-    inv = fdf.groupby("q")["reskill_usd"].sum().sort_index().div(1e6).reset_index()
-    fig = px.bar(inv, x="q", y="reskill_usd", title="Reskilling Investment by Quarter ($M)")
-    col1.plotly_chart(fig, use_container_width=True)
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        plot_df = by_ind_r.reset_index()
+        fig = px.scatter(plot_df, x="inv_per_worker", y="prod", size="workforce", color="sector",
+                          hover_name="industry", size_max=45,
+                          title="Investment per Worker vs Productivity Impact (bubble = workforce)")
+        fig.add_hline(y=plot_df["prod"].median(), line_dash="dot", line_color="gray")
+        fig.add_vline(x=plot_df["inv_per_worker"].median(), line_dash="dot", line_color="gray")
+        fig.add_annotation(x=plot_df["inv_per_worker"].max(), y=plot_df["prod"].min(),
+                            text="Diminishing returns ↓", showarrow=False, font=dict(color="#f87171"))
+        st.plotly_chart(fig, use_container_width=True)
+    with col2:
+        reg_df = by_reg_r.reset_index()
+        reg_df.columns = ["region", "cost_per_worker"]
+        reg_df = reg_df.sort_values("cost_per_worker", ascending=False)
+        fig = px.bar(reg_df, x="cost_per_worker", y="region", orientation="h",
+                     title="Cost per Worker by Region ($)", color_discrete_sequence=["#fb923c"])
+        fig.update_layout(yaxis={"categoryorder": "total ascending"})
+        st.plotly_chart(fig, use_container_width=True)
 
-    by_sec = fdf.groupby("sector")["wage_pct"].mean().sort_values(ascending=False).reset_index()
-    fig = px.bar(by_sec, x="sector", y="wage_pct", title="Avg Wage Change (%) by Sector",
-                 color=(by_sec["wage_pct"] >= 0), color_discrete_map={True: "#4ade80", False: "#f87171"})
-    fig.update_layout(showlegend=False)
-    col2.plotly_chart(fig, use_container_width=True)
+    eff_rank = by_ind_r["efficiency"].sort_values(ascending=False).reset_index()
+    eff_rank.columns = ["industry", "efficiency"]
+    fig = px.bar(eff_rank, x="efficiency", y="industry", orientation="h",
+                 title="Investment Efficiency Ranking (productivity pts per $1k invested)",
+                 color="efficiency", color_continuous_scale="RdYlGn")
+    fig.update_layout(yaxis={"categoryorder": "total ascending"}, coloraxis_showscale=False)
+    st.plotly_chart(fig, use_container_width=True)
 
-# ============ TAB 5: Workforce (HR) Analyst ============
+# ======================================================================
+# TAB 5 — HR Analyst: "Where is workforce risk highest?"
+# ======================================================================
 with tabs[4]:
+    st.subheader("Where is workforce risk highest?")
+
+    by_ind_h = fdf.groupby("industry").agg(
+        disp_risk=("disp_risk", "mean"),
+        created=("created", "sum"),
+        displaced=("disp_count", "sum"),
+        workforce=("workforce", "sum"),
+        sector=("sector", "first"),
+    )
+    by_ind_h["net"] = by_ind_h["created"] - by_ind_h["displaced"]
+
     total_created = fdf["created"].sum()
     total_displaced = fdf["disp_count"].sum()
     net = total_created - total_displaced
-    by_ind_risk = fdf.groupby("industry")["disp_risk"].mean().sort_values(ascending=False)
-    riskiest = by_ind_risk.index[0]
+    riskiest = by_ind_h["disp_risk"].idxmax()
+    critical = by_ind_h[(by_ind_h["disp_risk"] > by_ind_h["disp_risk"].median()) & (by_ind_h["net"] < 0)]
+    critical_count = len(critical)
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Jobs Created", f"{total_created:,}")
-    c2.metric("Jobs Displaced", f"{total_displaced:,}")
-    c3.metric("Net Job Balance", f"{net:+,}", "net positive" if net >= 0 else "net negative")
-    c4.metric("Highest-Risk Industry", riskiest, f"{by_ind_risk.iloc[0]:.1f} risk score")
+    c1.metric("Net Job Balance", f"{net:+,}", "positive" if net >= 0 else "negative")
+    c2.metric("Highest-Risk Industry", riskiest, f"{by_ind_h.loc[riskiest,'disp_risk']:.1f} risk score")
+    c3.metric("High-Risk & Shrinking Industries", critical_count, "risk > median AND net jobs < 0")
+    c4.metric("Avg Displacement Risk", f"{fdf['disp_risk'].mean():.1f}")
 
-    col1, col2 = st.columns(2)
-    by_ind = fdf.groupby("industry")[["created", "disp_count"]].sum()
-    by_ind["net"] = by_ind["created"] - by_ind["disp_count"]
-    top8 = by_ind.sort_values("net", ascending=False).head(8).reset_index()
-    melted = top8.melt(id_vars="industry", value_vars=["created", "disp_count"], var_name="type", value_name="jobs")
-    melted["type"] = melted["type"].map({"created": "Created", "disp_count": "Displaced"})
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        plot_df = by_ind_h.reset_index()
+        fig = px.scatter(plot_df, x="disp_risk", y="net", size="workforce", color="sector",
+                          hover_name="industry", size_max=45,
+                          title="Risk Matrix: Displacement Risk vs Net Job Balance (bubble = workforce)")
+        fig.add_hline(y=0, line_dash="dot", line_color="gray")
+        fig.add_vline(x=plot_df["disp_risk"].median(), line_dash="dot", line_color="gray")
+        fig.add_annotation(x=plot_df["disp_risk"].max(), y=plot_df["net"].min(),
+                            text="Critical zone ↓", showarrow=False, font=dict(color="#f87171"))
+        st.plotly_chart(fig, use_container_width=True)
+    with col2:
+        by_reg_h = fdf.groupby("region")["disp_risk"].mean().sort_values(ascending=False).reset_index()
+        fig = px.bar(by_reg_h, x="disp_risk", y="region", orientation="h",
+                     title="Avg Displacement Risk by Region", color_discrete_sequence=["#f87171"])
+        fig.update_layout(yaxis={"categoryorder": "total ascending"})
+        st.plotly_chart(fig, use_container_width=True)
+
+    top8 = by_ind_h.sort_values("net", ascending=True).head(8).reset_index()
+    melted = top8.melt(id_vars="industry", value_vars=["created", "displaced"], var_name="type", value_name="jobs")
+    melted["type"] = melted["type"].map({"created": "Created", "displaced": "Displaced"})
     fig = px.bar(melted, x="industry", y="jobs", color="type", barmode="group",
-                 title="Jobs Created vs Displaced — Top 8 Industries",
+                 title="Jobs Created vs Displaced — 8 Highest-Risk-of-Net-Loss Industries",
                  color_discrete_map={"Created": "#4ade80", "Displaced": "#f87171"})
-    col1.plotly_chart(fig, use_container_width=True)
-
-    by_reg_risk = fdf.groupby("region")["disp_risk"].mean().sort_values(ascending=False).reset_index()
-    fig = px.bar(by_reg_risk, x="region", y="disp_risk", title="Avg Displacement Risk Index by Region",
-                 color_discrete_sequence=["#f87171"])
-    col2.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True)
