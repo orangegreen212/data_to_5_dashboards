@@ -114,6 +114,13 @@ with tabs[0]:
                      title="Data Coverage — Records by Region × Year")
     st.plotly_chart(fig, use_container_width=True)
 
+    worst_field = missing_pct.idxmax()
+    quality_verdict = "reliable" if completeness > 95 and total_outliers < len(fdf) * 0.05 else "usable, but check gaps before trusting it fully"
+    st.info(f"💡 **Insight:** The data is **{quality_verdict}** — completeness is {completeness:.1f}%, "
+            f"the field with the most gaps is **{worst_field}** ({missing_pct.max():.1f}% missing), "
+            f"and {total_outliers} extreme values were flagged across key metrics. "
+            f"Coverage across region × year looks {'even' if coverage.values.std() < coverage.values.mean() else 'uneven — some region/year combos have far fewer records than others'}.")
+
 # ======================================================================
 # TAB 2 — Marketing/Adoption Analyst: "Where is AI adoption growing — and where next?"
 # ======================================================================
@@ -166,6 +173,11 @@ with tabs[1]:
     fig = px.bar(by_reg, x="region", y="adoption", title="Adoption Rate by Region", color_discrete_sequence=["#6ea8fe"])
     st.plotly_chart(fig, use_container_width=True)
 
+    st.info(f"💡 **Insight:** Adoption is growing {overall_growth:+.1f}% overall. "
+            f"**{fastest}** is growing fastest, while **{focus_next}** still has below-average adoption "
+            f"but strong growth — that's where extra investment would likely pay off most. "
+            f"**{by_reg.iloc[0]['region']}** leads all regions in adoption.")
+
 # ======================================================================
 # TAB 3 — Engagement Analyst: "Are employees actively using AI tools?"
 # ======================================================================
@@ -192,10 +204,21 @@ with tabs[2]:
 
     col1, col2 = st.columns(2)
     with col1:
-        fig = px.scatter(fdf_e, x="hours", y="prod", color="engagement_band", trendline="ols",
+        fig = px.scatter(fdf_e, x="hours", y="prod", color="engagement_band",
                           title="Usage Hours vs Productivity Impact (per record)",
                           color_discrete_map={"Low": "#f87171", "Medium": "#f0b100", "High": "#4ade80"})
+        valid = fdf_e.dropna(subset=["hours", "prod"])
+        if len(valid) > 1:
+            m, b = np.polyfit(valid["hours"], valid["prod"], 1)
+            xs = np.linspace(valid["hours"].min(), valid["hours"].max(), 50)
+            fig.add_trace(go.Scatter(x=xs, y=m * xs + b, mode="lines", name="Trend",
+                                      line=dict(color="white", dash="dash")))
         st.plotly_chart(fig, use_container_width=True)
+        if pd.notna(corr):
+            direction = "rises" if corr > 0 else "falls"
+            strength = "strongly" if abs(corr) > 0.5 else ("moderately" if abs(corr) > 0.2 else "barely")
+            st.info(f"💡 **Insight:** Productivity {direction} {strength} as usage hours increase "
+                    f"(r={corr:.2f}). {'More usage is paying off.' if corr>0.2 else 'Usage alone does not guarantee productivity gains — check tool quality or training.'}")
     with col2:
         band_counts = fdf_e["engagement_band"].value_counts().reindex(["Low", "Medium", "High"]).reset_index()
         band_counts.columns = ["band", "count"]
@@ -207,6 +230,9 @@ with tabs[2]:
     trend = fdf.groupby("q")["hours"].mean().sort_index().reset_index()
     fig = px.line(trend, x="q", y="hours", markers=True, title="Usage Hours Trend Over Time")
     st.plotly_chart(fig, use_container_width=True)
+
+    st.info(f"💡 **Insight:** {high_share:.0f}% of records fall in the High-engagement band. "
+            f"{'Engagement is broad-based, not just a few outliers.' if high_share > 30 else 'Only a minority of employees are heavy users — there is room to drive adoption of AI tools further.'}")
 
 # ======================================================================
 # TAB 4 — Revenue Analyst: "Are investments delivering value?"
@@ -262,6 +288,10 @@ with tabs[3]:
     fig.update_layout(yaxis={"categoryorder": "total ascending"}, coloraxis_showscale=False)
     st.plotly_chart(fig, use_container_width=True)
 
+    st.info(f"💡 **Insight:** **{best_eff}** gets the most productivity per dollar invested — a model worth copying. "
+            f"**{worst_eff}** spends heavily but sees little productivity gain, a sign of diminishing returns. "
+            f"Workers in **{highest_cost_region}** cost the most to reskill, so investment there needs the strongest justification.")
+
 # ======================================================================
 # TAB 5 — HR Analyst: "Where is workforce risk highest?"
 # ======================================================================
@@ -315,3 +345,8 @@ with tabs[4]:
                  title="Jobs Created vs Displaced — 8 Highest-Risk-of-Net-Loss Industries",
                  color_discrete_map={"Created": "#4ade80", "Displaced": "#f87171"})
     st.plotly_chart(fig, use_container_width=True)
+
+    balance_verdict = "AI is creating more jobs than it displaces overall" if net >= 0 else "AI is displacing more jobs than it creates overall"
+    st.info(f"💡 **Insight:** {balance_verdict} ({net:+,} net). "
+            f"**{riskiest}** carries the highest displacement risk, and **{critical_count} industries** combine "
+            f"above-average risk with actual net job losses — these deserve the most urgent workforce planning attention.")
